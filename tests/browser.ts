@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Page } from 'playwright';
 import { createApp } from '../server/app';
-import { catalog, type Game } from '../src/model';
+import { catalog, openingCash, type Game, type Journal } from '../src/model';
 
 const directory = await mkdtemp(join(tmpdir(), 'shop-browser-'));
 const app = createApp({ databasePath: join(directory, 'browser.sqlite') });
@@ -67,6 +67,29 @@ try {
 
     await page.goto(base);
     await page.getByRole('heading', { name: 'Лавка у дома', exact: true }).waitFor();
+
+    await button('Товары').click();
+    await button('Автозакупка: Хлеб').click();
+    const rule = page.getByRole('dialog');
+    await rule.getByLabel('Включить автозакупку').check();
+    await rule.getByLabel('Размер партии').fill('999');
+    await action('Сохранить правило');
+    await page.getByText('Лавка у дома · Хлеб: на партию не хватило денег.').waitFor();
+    const rejected = await snapshot();
+    const bread = rejected.stock.find(item => item.storeId === 1 && item.productId === 'bread');
+    assert.equal(bread?.rule.enabled, true);
+    assert.equal(bread?.quantity, 0);
+    assert.equal(rejected.cash, openingCash);
+    assert.equal(rejected.operationCount, 0);
+    await page.getByRole('table').waitFor();
+    await screen('06-insufficient-funds');
+
+    await button('Автозакупка: Хлеб').click();
+    await rule.getByLabel('Включить автозакупку').uncheck();
+    await rule.getByLabel('Размер партии').fill('8');
+    await action('Сохранить правило');
+    await rule.waitFor({ state: 'hidden' });
+    await button('Обзор').click();
     await buy('bread');
     await action('Позвать покупателя');
     const customer = (await snapshot()).pending!;
@@ -107,6 +130,16 @@ try {
     const after = await snapshot();
     assert.ok(after.operationCount - before >= 500);
     console.log(`Браузерный прогон: ${after.operationCount - before} новых операций.`);
+    const cashReport = await (await fetch(base + '/api/operations')).json() as Journal;
+    assert.equal(cashReport.openingCash + cashReport.totals.revenue - cashReport.totals.purchases
+      - cashReport.totals.expansion - cashReport.totals.payout, after.cash);
+    assert.equal(cashReport.closingCash, after.cash);
+    assert.equal(cashReport.count, after.operationCount);
+    console.log('Сверка кассы в сотых долях монеты:', JSON.stringify({
+      opening: cashReport.openingCash, ...cashReport.totals, closing: cashReport.closingCash,
+      operations: cashReport.count,
+    }));
+    await screen('07-simulation');
 
     await button('Журнал').click();
     await page.getByRole('table').waitFor();
@@ -115,7 +148,11 @@ try {
     await page.getByText(/страница 2 из/).waitFor();
     await page.getByLabel('Поиск по товару').fill('яблоки');
     await page.getByRole('combobox', { name: 'Точка', exact: true }).selectOption('2');
-    await page.getByRole('combobox', { name: 'Операция', exact: true }).selectOption('sale');
+    const operationFilter = page.getByRole('combobox', { name: 'Операция', exact: true });
+    await operationFilter.selectOption('delivery');
+    await page.getByRole('row').filter({ hasText: /Поставка.*Автозакупка.*Лавка у парка.*Яблоки/s }).first().waitFor();
+    await screen('08-automatic-deliveries');
+    await operationFilter.selectOption('sale');
     const rows = page.getByRole('row').filter({ hasText: 'Яблоки' });
     await rows.first().waitFor();
     assert.match(await rows.first().innerText(), /Продажа.*Лавка у парка/s);
@@ -132,7 +169,13 @@ try {
     await button('Сбросить веса').click();
     await page.getByRole('dialog').getByRole('button', { name: 'Сбросить веса', exact: true }).click();
     await page.getByText('Начальные веса · по 1/6 на каждый товар').waitFor();
-    assert.equal((await snapshot()).operationCount, after.operationCount);
+    const reset = await snapshot();
+    assert.equal(reset.operationCount, after.operationCount);
+    assert.equal(reset.cash, after.cash);
+    const resetWeights = reset.demand.filter(row => row.storeId === 2);
+    assert.equal(resetWeights.length, catalog.length);
+    assert.ok(resetWeights.every(row => row.weight === 1 / catalog.length && row.requests === 0 && row.sampleDay === null));
+    await screen('09-demand-reset');
     await page.reload();
     await page.getByRole('heading', { name: 'Лавка у дома', exact: true }).waitFor();
     assert.equal((await snapshot()).day, after.day);
